@@ -124,28 +124,26 @@ class LiveTrader:
         return df
 
     def compute_live_signal(self, df):
-        """Same dual-EMA + trend-strength logic as the backtest, on the latest closed bar.
+        """Compute the signal using the EXACT same function as the backtest.
+
+        Reusing backtest_engine.compute_signal_frame (which includes the ADX regime
+        filter) guarantees the live bot trades the same strategy that was validated
+        out-of-sample — no drift between backtest and live.
 
         Returns (direction in {-1,0,1}, latest_atr, latest_close).
         """
+        # Imported here to avoid a circular import at module load.
+        from backtest_engine import compute_signal_frame
+
+        sig, atr = compute_signal_frame(df, self.cfg)
         close = df["close"]
-        ema_fast = compute_ema(close, self.cfg.EMA_FAST)
-        ema_slow = compute_ema(close, self.cfg.EMA_SLOW)
-        atr = calculate_atr(df, self.cfg.ATR_PERIOD)
-
-        long_cond = (close > ema_slow) & (ema_fast > ema_slow)
-        short_cond = (close < ema_slow) & (ema_fast < ema_slow)
-
-        strength = (close - ema_slow).abs() / atr.replace(0, np.nan)
-        strong = strength > self.cfg.TREND_STRENGTH_THRESHOLD
-
-        sig = pd.Series(0, index=close.index)
-        sig[long_cond & strong] = 1
-        sig[short_cond & strong] = -1
-
-        # Use the last fully-closed bar (index -2) to avoid acting on a forming candle.
-        i = -2 if len(sig) >= 2 else -1
-        return int(sig.iloc[i]), float(atr.iloc[i]), float(close.iloc[i])
+        # ccxt returns the still-forming current candle as the last row (-1); the last
+        # FULLY CLOSED bar is -2. ATR/close are read from that closed bar. The signal is
+        # already shifted +1 inside compute_signal_frame, so the entry decision derived
+        # from the last closed bar lives at sig index -1.
+        if len(close) >= 2:
+            return int(sig.iloc[-1]), float(atr.iloc[-2]), float(close.iloc[-2])
+        return int(sig.iloc[-1]), float(atr.iloc[-1]), float(close.iloc[-1])
 
     # --------------------------------------------------------------- account
     def get_equity_usdt(self):

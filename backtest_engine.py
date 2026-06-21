@@ -31,6 +31,7 @@ from crypto_trend_bot_expert import (
     RiskManager,
     compute_ema,
     calculate_atr,
+    calculate_adx,
     load_real_data_if_available,
     generate_synthetic_ohlcv,
     ensure_dir,
@@ -40,7 +41,11 @@ logger = logging.getLogger(__name__)
 
 
 def compute_signal_frame(df, cfg):
-    """Dual-EMA + ATR-normalized trend-strength signal, lagged one bar (no lookahead)."""
+    """Dual-EMA + trend-strength + optional regime filters, lagged one bar (no lookahead).
+
+    Regime filters (ADX, EMA-slope) gate entries to TRENDING markets only, to suppress
+    the choppy-market whipsaws that hurt naive trend following.
+    """
     close = df["close"]
     ema_fast = compute_ema(close, cfg.EMA_FAST)
     ema_slow = compute_ema(close, cfg.EMA_SLOW)
@@ -51,9 +56,23 @@ def compute_signal_frame(df, cfg):
     strength = (close - ema_slow).abs() / atr.replace(0, np.nan)
     strong = strength > cfg.TREND_STRENGTH_THRESHOLD
 
+    # --- regime gate: only trade when the market is actually trending -----------
+    regime_ok = pd.Series(True, index=close.index)
+    if getattr(cfg, "USE_ADX_FILTER", False):
+        adx = calculate_adx(df, cfg.ADX_PERIOD)
+        regime_ok &= adx > cfg.ADX_MIN
+    if getattr(cfg, "USE_SLOPE_FILTER", False):
+        slope = (ema_slow - ema_slow.shift(cfg.SLOPE_LOOKBACK)) / ema_slow.shift(cfg.SLOPE_LOOKBACK)
+        # Long needs an up-sloping slow EMA, short needs down-sloping (with min magnitude).
+        long_cond &= slope > cfg.SLOPE_MIN_PCT
+        short_cond &= slope < -cfg.SLOPE_MIN_PCT
+
+    enter_long = long_cond & strong & regime_ok
+    enter_short = short_cond & strong & regime_ok
+
     sig = pd.Series(0, index=close.index)
-    sig[long_cond & strong] = 1
-    sig[short_cond & strong] = -1
+    sig[enter_long] = 1
+    sig[enter_short] = -1
     # Act on the *next* bar's open: shift the signal forward by one to avoid using
     # a bar's own close to trade within that same bar.
     return sig.shift(1).fillna(0), atr
@@ -214,6 +233,8 @@ def main():
     parser = argparse.ArgumentParser(description="Event-driven backtest / walk-forward")
     parser.add_argument("--walk", action="store_true", help="run walk-forward folds")
     parser.add_argument("--folds", type=int, default=5)
+    parser.add_argument("--compare", action="store_true",
+                        help="walk-forward A/B: filters OFF vs ON, per-fold delta")
     parser.add_argument("--synthetic", action="store_true",
                         help="use synthetic data instead of data/*.csv")
     args = parser.parse_args()
@@ -226,6 +247,31 @@ def main():
         data = generate_synthetic_ohlcv(cfg.SYNTHETIC_DAYS, cfg.RANDOM_SEED)
     else:
         print("Using REAL data from data/*.csv")
+
+    if args.compare:
+        print(f"\n=== WALK-FORWARD A/B: filters OFF vs ON ({args.folds} OOS folds) ===")
+
+        cfg_off = Config()
+        cfg_off.USE_ADX_FILTER = False
+        cfg_off.USE_SLOPE_FILTER = False
+        rows_off = walk_forward(data, cfg_off, args.folds)
+        rows_on = walk_forward(data, cfg, args.folds)  # cfg has filters on by default
+
+        print(f"{'Period':<26}{'OFF Sharpe':>12}{'ON Sharpe':>12}"
+              f"{'OFF Ret':>10}{'ON Ret':>10}")
+        for (period, mo), (_, mn) in zip(rows_off, rows_on):
+            so = mo.get("_sharpe", float("nan"))
+            sn = mn.get("_sharpe", float("nan"))
+            print(f"{period:<26}{so:>12.2f}{sn:>12.2f}"
+                  f"{mo['Total Return']:>10}{mn['Total Return']:>10}")
+
+        so = [m["_sharpe"] for _, m in rows_off if "_sharpe" in m]
+        sn = [m["_sharpe"] for _, m in rows_on if "_sharpe" in m]
+        print(f"\n  OFF: {sum(s>0 for s in so)}/{len(so)} folds +, mean Sharpe {np.mean(so):.2f}")
+        print(f"  ON : {sum(s>0 for s in sn)}/{len(sn)} folds +, mean Sharpe {np.mean(sn):.2f}")
+        worst_off = min(so); worst_on = min(sn)
+        print(f"  Worst fold Sharpe:  OFF {worst_off:.2f}  ->  ON {worst_on:.2f}")
+        return
 
     if args.walk:
         print(f"\n=== WALK-FORWARD ({args.folds} out-of-sample folds) ===")

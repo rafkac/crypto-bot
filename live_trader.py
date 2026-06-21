@@ -196,7 +196,11 @@ class LiveTrader:
         # safety net and the source of truth — it protects the position even if the
         # native exchange stop below fails to rest (e.g. Binance demo silently
         # drops trigger orders). Persisted so it survives a restart.
-        self.stops[asset] = {"stop": stop_price, "direction": int(direction)}
+        self.stops[asset] = {
+            "stop": stop_price,
+            "direction": int(direction),
+            "entry": float(price),
+        }
         self._save_stops()
 
         # Try to also place a native server-side stop (works on live; protects
@@ -258,6 +262,45 @@ class LiveTrader:
             del self.stops[asset]
             self._save_stops()
 
+    def update_trailing_stop(self, asset, live_price, atr, current):
+        """Ratchet the recorded stop in the favorable direction to lock in profit.
+
+        Uses the same ATR-based trailing logic as the backtest's RiskManager. The
+        stop only ever moves up (for longs) or down (for shorts); it never loosens.
+        Re-syncs the native exchange stop too when one is in use.
+        """
+        rec = self.stops.get(asset)
+        if not rec or current == 0 or atr <= 0:
+            return
+        direction = rec.get("direction", int(np.sign(current)))
+        entry = rec.get("entry", live_price)
+        new_stop = self.risk_manager.update_trailing_stop(
+            entry, live_price, atr, direction, rec["stop"]
+        )
+        new_stop = float(self.exchange.price_to_precision(asset, new_stop))
+        if new_stop != rec["stop"]:
+            logger.info(
+                f"{asset}: trailing stop {rec['stop']} -> {new_stop} "
+                f"(price {live_price:.2f})"
+            )
+            rec["stop"] = new_stop
+            self._save_stops()
+            self._resync_native_stop(asset, abs(current), direction, new_stop)
+
+    def _resync_native_stop(self, asset, amount, direction, stop_price):
+        """Cancel and re-place the native stop at the new level (live accounts)."""
+        if self.dry_run:
+            return
+        stop_side = "sell" if direction > 0 else "buy"
+        try:
+            self.exchange.cancel_all_orders(asset)
+            self.exchange.create_order(
+                asset, "STOP_MARKET", stop_side, amount, None,
+                {"stopPrice": stop_price, "triggerPrice": stop_price, "reduceOnly": True},
+            )
+        except Exception as e:
+            logger.debug(f"{asset}: native stop resync skipped: {e}")
+
     def check_synthetic_stop(self, asset, price, current):
         """Exit via market order if price has crossed the recorded stop level.
 
@@ -298,14 +341,15 @@ class LiveTrader:
                     f"position={current}"
                 )
 
-                # 1) Safety net FIRST: synthetic stop, against the LIVE price (not the
-                #    last closed daily bar). If price crossed our recorded stop level,
-                #    close now regardless of signal.
+                # 1) Manage the open position FIRST, against the LIVE price (not the
+                #    last closed daily bar): ratchet the trailing stop to lock in
+                #    profit, then exit if price has crossed the (possibly trailed) stop.
                 if current != 0:
                     try:
                         live_price = float(self.exchange.fetch_ticker(asset)["last"])
                     except Exception:
                         live_price = price  # fall back to bar close
+                    self.update_trailing_stop(asset, live_price, atr, current)
                     if self.check_synthetic_stop(asset, live_price, current):
                         current = 0.0
                         continue

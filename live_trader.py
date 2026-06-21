@@ -16,6 +16,7 @@ Educational / research use only. Live trading carries a high risk of loss.
 """
 
 import os
+import json
 import time
 import logging
 
@@ -89,6 +90,28 @@ class LiveTrader:
 
         # Load markets up front so symbol/precision lookups work.
         self.exchange.load_markets()
+
+        # Persisted stop levels: {asset: {"stop": price, "direction": ±1}}.
+        # This is the source of truth for the synthetic-stop safety net, and it
+        # survives restarts so a position is never left unmonitored after a crash.
+        env = "live" if live else "demo"
+        self.stops_path = os.path.join(self.cfg.OUTPUT_DIR, f"stops_{env}.json")
+        self.stops = self._load_stops()
+
+    # ------------------------------------------------------------ stop state
+    def _load_stops(self):
+        if os.path.exists(self.stops_path):
+            try:
+                with open(self.stops_path) as f:
+                    return json.load(f)
+            except Exception as e:
+                logger.error(f"Could not read stops file {self.stops_path}: {e}")
+        return {}
+
+    def _save_stops(self):
+        os.makedirs(os.path.dirname(self.stops_path), exist_ok=True)
+        with open(self.stops_path, "w") as f:
+            json.dump(self.stops, f, indent=2)
 
     # ------------------------------------------------------------------ data
     def fetch_ohlcv_df(self, asset, limit=None):
@@ -169,25 +192,92 @@ class LiveTrader:
         entry = self.exchange.create_order(asset, "market", side, amount)
         logger.info(f"{asset}: ENTRY {side} {amount} -> order {entry.get('id')}")
 
-        # Attached protective stop (reduceOnly, opposite side)
-        stop_side = "sell" if direction > 0 else "buy"
-        self.exchange.create_order(
-            asset, "STOP_MARKET", stop_side, amount, None,
-            {"stopPrice": stop_price, "reduceOnly": True},
-        )
-        logger.info(f"{asset}: STOP_MARKET {stop_side} {amount} @ {stop_price} (reduceOnly)")
+        # Always record the stop level locally first. This is the synthetic-stop
+        # safety net and the source of truth — it protects the position even if the
+        # native exchange stop below fails to rest (e.g. Binance demo silently
+        # drops trigger orders). Persisted so it survives a restart.
+        self.stops[asset] = {"stop": stop_price, "direction": int(direction)}
+        self._save_stops()
 
-    def flatten(self, asset, signed_amount):
+        # Try to also place a native server-side stop (works on live; protects
+        # even if the bot is offline). Then VERIFY it actually rests — never trust
+        # the create_order response alone.
+        stop_side = "sell" if direction > 0 else "buy"
+        native_ok = False
+        try:
+            self.exchange.create_order(
+                asset, "STOP_MARKET", stop_side, amount, None,
+                {"stopPrice": stop_price, "triggerPrice": stop_price, "reduceOnly": True},
+            )
+            native_ok = self._native_stop_rests(asset, stop_price)
+        except Exception as e:
+            logger.error(f"{asset}: native stop placement failed: {e}")
+
+        if native_ok:
+            logger.info(
+                f"{asset}: STOP_MARKET {stop_side} {amount} @ {stop_price} "
+                f"(reduceOnly) — verified resting on exchange."
+            )
+        else:
+            logger.warning(
+                f"{asset}: native stop did NOT rest on the exchange. Position is "
+                f"protected by the bot's SYNTHETIC stop @ {stop_price} only — this "
+                f"requires the bot to keep running. (Expected on Binance demo.)"
+            )
+
+    def _native_stop_rests(self, asset, stop_price):
+        """Confirm a reduceOnly stop order is actually open on the exchange."""
+        try:
+            for o in self.exchange.fetch_open_orders(asset):
+                trig = o.get("triggerPrice") or o.get("stopPrice")
+                otype = (o.get("type") or "").lower()
+                if trig and "stop" in otype and o.get("status") == "open":
+                    return True
+        except Exception as e:
+            logger.error(f"{asset}: could not verify native stop: {e}")
+        return False
+
+    def flatten(self, asset, signed_amount, reason=""):
         """Close an existing position with a reduceOnly market order."""
         amount = abs(signed_amount)
         side = "sell" if signed_amount > 0 else "buy"
+        tag = f" ({reason})" if reason else ""
         if self.dry_run:
-            logger.info(f"[DRY_RUN] {asset}: flatten {side} {amount} (reduceOnly)")
+            logger.info(f"[DRY_RUN] {asset}: flatten {side} {amount} (reduceOnly){tag}")
             return
         self.exchange.create_order(
             asset, "market", side, amount, None, {"reduceOnly": True}
         )
-        logger.info(f"{asset}: FLATTEN {side} {amount}")
+        logger.info(f"{asset}: FLATTEN {side} {amount}{tag}")
+        # Cancel any leftover native stop and clear the recorded stop level.
+        try:
+            self.exchange.cancel_all_orders(asset)
+        except Exception:
+            pass
+        if asset in self.stops:
+            del self.stops[asset]
+            self._save_stops()
+
+    def check_synthetic_stop(self, asset, price, current):
+        """Exit via market order if price has crossed the recorded stop level.
+
+        This is the safety net that works on demo AND live, and the only stop that
+        functions when the native exchange stop failed to rest. Returns True if it
+        closed the position.
+        """
+        rec = self.stops.get(asset)
+        if not rec or current == 0:
+            return False
+        stop = rec["stop"]
+        breached = (current > 0 and price <= stop) or (current < 0 and price >= stop)
+        if breached:
+            logger.warning(
+                f"{asset}: SYNTHETIC STOP hit (price {price:.2f} crossed stop {stop:.2f}) "
+                f"— closing position."
+            )
+            self.flatten(asset, current, reason="synthetic stop")
+            return True
+        return False
 
     # ------------------------------------------------------------------ loop
     def step(self):
@@ -208,9 +298,21 @@ class LiveTrader:
                     f"position={current}"
                 )
 
-                # Exit if we hold a position whose direction no longer matches the signal.
+                # 1) Safety net FIRST: synthetic stop, against the LIVE price (not the
+                #    last closed daily bar). If price crossed our recorded stop level,
+                #    close now regardless of signal.
+                if current != 0:
+                    try:
+                        live_price = float(self.exchange.fetch_ticker(asset)["last"])
+                    except Exception:
+                        live_price = price  # fall back to bar close
+                    if self.check_synthetic_stop(asset, live_price, current):
+                        current = 0.0
+                        continue
+
+                # 2) Exit if we hold a position whose direction no longer matches the signal.
                 if current != 0 and np.sign(current) != direction:
-                    self.flatten(asset, current)
+                    self.flatten(asset, current, reason="signal flip")
                     current = 0.0
 
                 if direction == 0 or current != 0:

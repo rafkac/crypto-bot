@@ -104,6 +104,11 @@ class Config:
     # Costs & Slippage (more conservative)
     FEE_RATE = 0.0006
     SLIPPAGE_BPS = 3
+
+    # Backtest realism (model real perp costs the naive backtest ignored)
+    BACKTEST_FUNDING_DAILY = 0.0003   # ~0.01%/8h * 3 = ~11%/yr drag on the paying side
+    STOP_SLIPPAGE_BPS = 15            # extra slippage when a stop triggers in a fast move
+    MODEL_STOP_GAPS = True            # fill stops at worse of stop level vs bar open (gap-through)
     
     # Capital & MC
     INITIAL_CAPITAL = 100_000.0

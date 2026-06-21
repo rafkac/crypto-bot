@@ -92,6 +92,24 @@ class EventBacktester:
         s = self.cfg.SLIPPAGE_BPS / 10000.0
         return price * (1 + s) if side == "buy" else price * (1 - s)
 
+    def _stop_fill(self, stop_price, bar_open, direction):
+        """Realistic stop fill: model gap-throughs and wider fast-market slippage.
+
+        A stop rarely fills exactly at its trigger. If the bar opened beyond the stop
+        (a gap), the real fill is at/near the open, not the stop. We take the worse of
+        the two for the position, then add extra stop slippage.
+        """
+        exit_side = "sell" if direction > 0 else "buy"
+        px = stop_price
+        if getattr(self.cfg, "MODEL_STOP_GAPS", False):
+            # Worse-of: for a long stop (selling), a gap-down open fills lower.
+            if direction > 0:
+                px = min(stop_price, bar_open)
+            else:
+                px = max(stop_price, bar_open)
+        s = self.cfg.STOP_SLIPPAGE_BPS / 10000.0
+        return px * (1 - s) if exit_side == "sell" else px * (1 + s)
+
     def run(self, start=None, end=None):
         cfg = self.cfg
         # Align all assets on a common date index.
@@ -129,6 +147,12 @@ class EventBacktester:
                 # --- manage an open position -------------------------------
                 if p is not None:
                     d = p["direction"]
+                    # Perp funding drag: charge the held notional each bar. Modeled as a
+                    # cost on the paying side (a conservative, realistic haircut the
+                    # naive backtest ignored entirely).
+                    fund = getattr(cfg, "BACKTEST_FUNDING_DAILY", 0.0)
+                    day_pnl -= abs(c * p["amount"]) * fund
+
                     # Trail the stop using this bar's ATR (favorable direction only).
                     if not np.isnan(atr):
                         p["stop"] = self.rm.update_trailing_stop(
@@ -139,8 +163,10 @@ class EventBacktester:
                     flip = sig != 0 and sig != d
 
                     if stop_hit or flip:
-                        exit_px = p["stop"] if stop_hit else c
-                        exit_px = self._slip(exit_px, "sell" if d > 0 else "buy")
+                        if stop_hit:
+                            exit_px = self._stop_fill(p["stop"], o, d)
+                        else:
+                            exit_px = self._slip(c, "sell" if d > 0 else "buy")
                         pnl = (exit_px - p["entry"]) * d * p["amount"]
                         fee = abs(exit_px * p["amount"]) * cfg.FEE_RATE
                         day_pnl += pnl - fee

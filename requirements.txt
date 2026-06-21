@@ -1,0 +1,7 @@
+numpy>=1.24
+pandas>=2.0
+matplotlib>=3.7
+ccxt>=4.0
+scipy>=1.10
+# Optional for advanced backtesting: vectorbt (pip install vectorbt) - not required for this starter
+# For production: add ta-lib or pandas-ta for more indicators if desired

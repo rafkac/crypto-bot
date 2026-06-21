@@ -67,12 +67,23 @@ class LiveTrader:
             "apiKey": api_key,
             "secret": api_secret,
             "enableRateLimit": True,
-            "options": {"defaultType": "future"},  # USDⓈ-M futures
+            "options": {
+                "defaultType": "future",  # USDⓈ-M futures
+                # Demo host is futures-only: only load linear markets so ccxt never
+                # calls the spot/margin (sapi) endpoints, which don't exist there.
+                "fetchMarkets": {"types": ["linear"]},
+            },
+            # The demo/futures host has no spot 'sapi' endpoints, so disable the
+            # currency fetch that load_markets() would otherwise trigger.
+            "has": {"fetchCurrencies": False},
         })
 
         if not live:
-            self.exchange.set_sandbox_mode(True)
-            logger.info("LiveTrader connected to Binance Futures TESTNET (sandbox).")
+            # Binance deprecated set_sandbox_mode for futures; point the API URLs at the
+            # demo/testnet futures host (testnet.binancefuture.com) directly instead.
+            # Keys must be created at the Binance Demo Trading API management page.
+            self.exchange.urls["api"] = self.exchange.urls["test"]
+            logger.info("LiveTrader connected to Binance Futures DEMO trading (testnet host).")
         else:
             logger.warning("LiveTrader connected to Binance Futures LIVE (REAL MONEY).")
 

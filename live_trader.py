@@ -323,7 +323,11 @@ class LiveTrader:
     # ------------------------------------------------------------------ loop
     def step(self):
         """One evaluation pass across all configured assets."""
-        equity = self.get_equity_usdt()
+        try:
+            equity = self.get_equity_usdt()
+        except Exception as e:
+            logger.error(f"Could not fetch equity this pass (will retry next pass): {e}")
+            return
         if equity <= 0:
             logger.warning("Account USDT equity is 0 — fund the (testnet) account first.")
             return
@@ -389,7 +393,12 @@ class LiveTrader:
         try:
             while iterations is None or i < iterations:
                 logger.info(f"--- Pass {i + 1} ---")
-                self.step()
+                try:
+                    self.step()
+                except Exception as e:
+                    # A transient error (network blip, exchange 5xx, rate limit) must
+                    # never kill the loop — log it and carry on to the next pass.
+                    logger.error(f"Pass {i + 1} failed, continuing to next pass: {e}")
                 i += 1
                 if iterations is not None and i >= iterations:
                     break
